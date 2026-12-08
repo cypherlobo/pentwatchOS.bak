@@ -1,0 +1,31 @@
+# Stock files removed before the replace tree is applied.
+# One path per line, relative to the partition root (system/... or vendor/...).
+# SYSTEM PARTITION
+system/etc/recovery-resource.dat
+system/recovery-from-boot.p
+system/app/ClockworkFlashlight
+system/app/RemindersPrebuiltWearable
+system/app/TranslatePrebuiltWearable
+system/app/WearHandwriting
+system/priv-app/FitnessPrebuiltWearable
+system/priv-app/TicAppsService
+system/priv-app/TicCompanionWear
+system/priv-app/TicMcuService
+system/priv-app/TicSystem
+system/priv-app/TicWatchface
+system/priv-app/WristGesturesTutorial
+# VENDOR PARTITION
+vendor/app/TicAccountWear
+vendor/app/TicBloodOxygen
+vendor/app/TicBreath
+vendor/app/TicCalculator
+vendor/app/TicFitness
+vendor/app/TicHealth
+vendor/app/TicHeartRate
+vendor/app/TicLauncher
+vendor/app/TicNoise
+vendor/app/TicPressure
+vendor/app/TicPrivacy
+vendor/app/TicRecorder
+vendor/app/TicSleep
+vendor/app/TicCare
