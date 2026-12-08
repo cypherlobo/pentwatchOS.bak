@@ -33,6 +33,8 @@
 #   SKIP_PATCHES    1 to skip APK resource patches     (default 0)
 #   KEEP_WORKDIR    1 to keep the temp directory       (default 0)
 #   APKTOOL         apktool command                    (default apktool, needs 2.9+)
+#   STRICT_PATCHES  1 to stop when an APK patch fails  (default 0: warn, keep stock APK)
+#   DEVICE_SDK      minSdk used to rebuild resources   (default 28, Android 9)
 
 set -Eeuo pipefail
 
@@ -47,6 +49,8 @@ KEEP_WORKDIR="${KEEP_WORKDIR:-0}"
 # apktool 2.9+ is required: older versions cannot rebuild apps that contain
 # inline "$" resources (ClockworkSettings does). Distro packages are too old.
 APKTOOL="${APKTOOL:-apktool}"
+STRICT_PATCHES="${STRICT_PATCHES:-0}"
+DEVICE_SDK="${DEVICE_SDK:-28}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 FLASH_DIR="${FLASH_DIR:-$SCRIPT_DIR/../flash}"
@@ -232,35 +236,48 @@ patch_apk() {
   built="$work/built.apk"
   mkdir -p "$work"
 
-  $APKTOOL d -f -s -o "$decoded" -p "$TMP/apktool-fw" "$apk" >/dev/null
+  # Every step returns on failure: set -e is not active when the caller
+  # checks this function's status, and the stock APK must stay untouched.
+  $APKTOOL d -f -s -o "$decoded" -p "$TMP/apktool-fw" "$apk" >/dev/null || return 1
+
+  # Stock apps often declare an old minSdk while using newer resources
+  # (e.g. adaptive icons in mipmap-anydpi), which aapt2 rejects. The rebuilt
+  # manifest is thrown away, so raise minSdk to the device level (Android 9).
+  local min_sdk
+  min_sdk="$(sed -nE "s/^[[:space:]]*minSdkVersion:[[:space:]]*'?([0-9]+)'?.*/\1/p" "$decoded/apktool.yml" | head -1)"
+  if [ -z "$min_sdk" ] || [ "$min_sdk" -lt "$DEVICE_SDK" ]; then
+    sed -i -E "s/^([[:space:]]*minSdkVersion:).*/\1 '$DEVICE_SDK'/" "$decoded/apktool.yml" || return 1
+  fi
 
   while IFS= read -r -d '' part; do
     local rel="${part#"$patch_dir"/}"
     case "$rel" in
       *.xml.part)
-        python3 "$SCRIPT_DIR/merge_strings.py" "$part" "$decoded/${rel%.part}"
+        python3 "$SCRIPT_DIR/merge_strings.py" "$part" "$decoded/${rel%.part}" || return 1
         ;;
       *)
         # Any other file is a direct replacement (drawables, raw files...).
-        mkdir -p "$(dirname "$decoded/$rel")"
-        cp "$part" "$decoded/$rel"
+        mkdir -p "$(dirname "$decoded/$rel")" && cp "$part" "$decoded/$rel" || return 1
         ;;
     esac
   done < <(find "$patch_dir" -type f -print0)
 
-  $APKTOOL b -o "$built" -p "$TMP/apktool-fw" "$decoded" >/dev/null
+  $APKTOOL b -o "$built" -p "$TMP/apktool-fw" "$decoded" >/dev/null || return 1
 
   # Swap resources.arsc (stored uncompressed) and res/ into a copy of the original APK.
   mkdir -p "$work/res-new"
-  unzip -o -q "$built" 'resources.arsc' 'res/*' -d "$work/res-new"
-  cp "$apk" "$work/patched.apk"
+  unzip -o -q "$built" 'resources.arsc' 'res/*' -d "$work/res-new" || return 1
+  cp "$apk" "$work/patched.apk" || return 1
   zip -q -d "$work/patched.apk" 'res/*' >/dev/null 2>&1 || true
-  (cd "$work/res-new" && zip -q -0 "$work/patched.apk" resources.arsc && zip -q -r -D "$work/patched.apk" res)
-  zipalign -f -p 4 "$work/patched.apk" "$work/aligned.apk"
+  (cd "$work/res-new" && zip -q -0 "$work/patched.apk" resources.arsc && zip -q -r -D "$work/patched.apk" res) || return 1
+  zipalign -f -p 4 "$work/patched.apk" "$work/aligned.apk" || return 1
+  [ -s "$work/aligned.apk" ] || return 1
+  # Only now overwrite the stock APK (in place, to keep owner and label).
   cat "$work/aligned.apk" > "$apk"
 }
 
 if [ "$SKIP_PATCHES" != 1 ] && [ -d "$PATCHES" ]; then
+  log "Applying APK patches"
   # apktool needs the device framework to decode system apps.
   mkdir -p "$TMP/apktool-fw"
   for fw in "$SYS_ROOT"/framework/*.apk; do
@@ -268,7 +285,15 @@ if [ "$SKIP_PATCHES" != 1 ] && [ -d "$PATCHES" ]; then
     $APKTOOL if -p "$TMP/apktool-fw" "$fw" >/dev/null 2>&1 || warn "could not install framework $(basename "$fw")"
   done
   while IFS= read -r -d '' patch_dir; do
-    patch_apk "$patch_dir"
+    # A failed patch is cosmetic: keep the stock APK and continue, unless
+    # STRICT_PATCHES=1 asks to stop the build.
+    if ! patch_apk "$patch_dir"; then
+      [ "$STRICT_PATCHES" = 1 ] && die "patch $(basename "$patch_dir") failed"
+      warn "patch $(basename "$patch_dir") failed, keeping the stock APK"
+      if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        echo "::warning::APK patch $(basename "$patch_dir") failed, stock APK kept"
+      fi
+    fi
   done < <(find "$PATCHES" -mindepth 1 -maxdepth 1 -type d -name '*.apk' -print0)
 fi
 
