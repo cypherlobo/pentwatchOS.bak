@@ -1,0 +1,21 @@
+diff --git a/.github/workflows/build-rom.yml b/.github/workflows/build-rom.yml
+index 51b1181..c030456 100644
+--- a/.github/workflows/build-rom.yml
++++ b/.github/workflows/build-rom.yml
+@@ -55,7 +55,6 @@ jobs:
+     env:
+       DEVICE: ${{ matrix.device }}
+       GH_TOKEN: ${{ github.token }}
+-      WORK: ${{ github.workspace }}/../work
+       APKTOOL_VERSION: "2.12.1"
+       APKTOOL_SHA256: "66cf4524a4a45a7f56567d08b2c9b6ec237bcdd78cee69fd4a59c8a0243aeafa"
+       STOCK_URL_ROVER: ${{ secrets.STOCK_URL_ROVER }}
+@@ -68,6 +67,8 @@ jobs:
+       - name: Find stock image source
+         id: stock
+         run: |
++          # Absolute path without "..": upload-artifact rejects relative segments.
++          echo "WORK=$RUNNER_TEMP/work" >> "$GITHUB_ENV"
+           var="STOCK_URL_${DEVICE^^}"
+           if [ -n "${!var:-}" ]; then
+             echo "source=url" >> "$GITHUB_OUTPUT"
