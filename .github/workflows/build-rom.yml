@@ -1,0 +1,146 @@
+# Build the PentWatch ROM zip on GitHub-hosted runners.
+#
+# Stock images come from a download link stored in a repository secret:
+#   STOCK_URL_ROVER, STOCK_URL_RUBYFISH, STOCK_URL_RICEFISH
+# (Google Drive "anyone with the link" or any direct URL; see tools/fetch-stock.sh).
+# As a fallback, assets of a release tagged "stock-<device>" are used.
+# Devices with neither are skipped.
+
+name: Build ROM
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: Watch to build for
+        type: choice
+        options: [all, rover, rubyfish, ricefish]
+        default: rover
+      version:
+        description: ROM version (empty = date + run number)
+        required: false
+      publish:
+        description: Publish the zips as a GitHub release
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "devices/**"
+      - "config/**"
+      - "overlay/**"
+      - "builder/**"
+      - ".github/workflows/build-rom.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-rom-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # Manual runs build the chosen device (or all); pushes build all of them.
+        device: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.device != 'all') && format('["{0}"]', inputs.device) || '["rover","rubyfish","ricefish"]') }}
+    env:
+      DEVICE: ${{ matrix.device }}
+      GH_TOKEN: ${{ github.token }}
+      WORK: ${{ github.workspace }}/../work
+      STOCK_URL_ROVER: ${{ secrets.STOCK_URL_ROVER }}
+      STOCK_URL_RUBYFISH: ${{ secrets.STOCK_URL_RUBYFISH }}
+      STOCK_URL_RICEFISH: ${{ secrets.STOCK_URL_RICEFISH }}
+
+    steps:
+      - name: Find stock image source
+        id: stock
+        run: |
+          var="STOCK_URL_${DEVICE^^}"
+          if [ -n "${!var:-}" ]; then
+            echo "source=url" >> "$GITHUB_OUTPUT"
+            # Cache key changes when the link changes, without exposing it.
+            echo "key=$(printf '%s' "${!var}" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          elif gh release view "stock-$DEVICE" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "source=release" >> "$GITHUB_OUTPUT"
+            echo "key=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No $var secret and no stock-$DEVICE release, skipping $DEVICE"
+            echo "source=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.stock.outputs.source != 'none'
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        if: steps.stock.outputs.source != 'none'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            e2fsprogs attr android-sdk-libsparse-utils apktool zipalign \
+            zip unzip p7zip-full file
+
+      # Stock images are large; keep them between runs instead of downloading every time.
+      - name: Restore stock image cache
+        if: steps.stock.outputs.source != 'none'
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: stock-cache/${{ matrix.device }}
+          key: stock-${{ matrix.device }}-${{ steps.stock.outputs.key }}
+
+      - name: Download stock images
+        if: steps.stock.outputs.source != 'none' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "stock-cache/$DEVICE"
+          if [ "${{ steps.stock.outputs.source }}" = url ]; then
+            var="STOCK_URL_${DEVICE^^}"
+            bash tools/fetch-stock.sh "${!var}" "stock-cache/$DEVICE"
+          else
+            gh release download "stock-$DEVICE" -R "$GITHUB_REPOSITORY" -D "stock-cache/$DEVICE"
+            for f in "stock-cache/$DEVICE"/*.gz; do [ -e "$f" ] && gunzip "$f"; done
+          fi
+
+      - name: Prepare work volume
+        if: steps.stock.outputs.source != 'none'
+        run: |
+          mkdir -p "$WORK/stock" "$WORK/out"
+          ln -s "$GITHUB_WORKSPACE/stock-cache/$DEVICE" "$WORK/stock/$DEVICE"
+          ln -s "$GITHUB_WORKSPACE" "$WORK/rom"
+          ln -s "$GITHUB_WORKSPACE/overlay" "$WORK/overlay"
+          if [ ! -d devices ]; then
+            echo "::error::Device files missing. Run the 'Import OneOS (run once)' workflow first."
+            exit 1
+          fi
+
+      - name: Build ROM
+        if: steps.stock.outputs.source != 'none'
+        run: |
+          VERSION="${{ inputs.version }}"
+          [ -n "$VERSION" ] || VERSION="$(date +%Y%m%d)-${GITHUB_RUN_NUMBER}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          sudo --preserve-env=WORK env ROM_VERSION="$VERSION" \
+            bash builder/scripts/build.sh "$DEVICE"
+          sudo chown -R "$(id -u):$(id -g)" "$WORK/out"
+          ls -lh "$WORK/out"
+
+      - name: Upload build artifact
+        if: steps.stock.outputs.source != 'none'
+        uses: actions/upload-artifact@v4
+        with:
+          name: PentWatch-${{ matrix.device }}-${{ env.VERSION }}
+          path: ${{ env.WORK }}/out/*
+          compression-level: 0
+          retention-days: 14
+
+      - name: Publish release
+        if: steps.stock.outputs.source != 'none' && inputs.publish
+        run: |
+          TAG="v$VERSION"
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "PentWatch $VERSION" --notes "Automated build from ${GITHUB_SHA::7}"
+          gh release upload "$TAG" "$WORK"/out/* --clobber

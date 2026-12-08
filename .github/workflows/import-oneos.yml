@@ -1,0 +1,75 @@
+# One-time import of the OneOS Wear device files into this repository.
+#
+# Only the files that end up on the watch are taken from upstream:
+#   upstream .../replace/device/<dev>/  ->  devices/<dev>/replace/
+#   upstream .../patches/device/<dev>/  ->  devices/<dev>/patches/
+#   upstream deletefiles list           ->  config/deletefiles.txt
+# The upstream build tools (JBART, SuperR) are not imported.
+# APKs are stored as normal git files (all are under 100 MB), so no Git LFS
+# is needed afterwards. Files that already exist here are never overwritten.
+
+name: Import OneOS (run once)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream:
+        description: Upstream repository to import
+        default: ONE-WearOS/OneOS-Wear_CustomROM-Repository
+      brand:
+        description: ROM brand name
+        default: PentWatch
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download upstream with LFS files
+        run: |
+          UP="$RUNNER_TEMP/upstream"
+          git clone --depth 1 "https://github.com/${{ inputs.upstream }}.git" "$UP"
+          git -C "$UP" lfs pull
+          # Fail if any APK is still an LFS pointer (upstream LFS quota exhausted).
+          if grep -rl --include='*.apk' '^version https://git-lfs' "$UP" ; then
+            echo "::error::Some APKs could not be downloaded from upstream LFS"
+            exit 1
+          fi
+          echo "UPSTREAM_SHA=$(git -C "$UP" rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Copy device files into devices/ and config/
+        run: |
+          UP="$RUNNER_TEMP/upstream"
+          REPOS="$UP/jbart/projects/repositories"
+          for kind in replace patches; do
+            for dir in "$REPOS/$kind/device"/*/; do
+              dev="$(basename "$dir")"
+              mkdir -p "devices/$dev/$kind"
+              # --update=none: never overwrite files already in this repository
+              cp -a --update=none "$dir." "devices/$dev/$kind/"
+            done
+          done
+          mkdir -p config
+          if [ ! -f config/deletefiles.txt ]; then
+            {
+              echo "# Stock files removed before the replace tree is applied."
+              echo "# One path per line, relative to the partition root (system/... or vendor/...)."
+              grep -v '^include' "$UP/jbart/data/settings/deletefiles/system.conf"
+            } > config/deletefiles.txt
+          fi
+          ls devices
+
+      - name: Rebrand
+        run: bash builder/scripts/rebrand-rom.sh . "${{ inputs.brand }}"
+
+      - name: Commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Import OneOS Wear device files (${{ inputs.upstream }}@$UPSTREAM_SHA) and rebrand to ${{ inputs.brand }}"
+          git push
