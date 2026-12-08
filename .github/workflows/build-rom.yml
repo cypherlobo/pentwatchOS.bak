@@ -5,6 +5,11 @@
 # (Google Drive "anyone with the link" or any direct URL; see tools/fetch-stock.sh).
 # As a fallback, assets of a release tagged "stock-<device>" are used.
 # Devices with neither are skipped.
+#
+# Custom kernel per device (optional), from repository variables:
+#   KERNEL_SOURCE_ROVER, KERNEL_SOURCE_RUBYFISH
+# Value: "owner/repo" (newest release's AnyKernel3 zip) or a direct zip URL.
+# A kernel committed in devices/<device>/kernel/ takes priority.
 
 name: Build ROM
 
@@ -51,9 +56,14 @@ jobs:
       DEVICE: ${{ matrix.device }}
       GH_TOKEN: ${{ github.token }}
       WORK: ${{ github.workspace }}/../work
+      APKTOOL_VERSION: "2.12.1"
+      APKTOOL_SHA256: "66cf4524a4a45a7f56567d08b2c9b6ec237bcdd78cee69fd4a59c8a0243aeafa"
       STOCK_URL_ROVER: ${{ secrets.STOCK_URL_ROVER }}
       STOCK_URL_RUBYFISH: ${{ secrets.STOCK_URL_RUBYFISH }}
-      
+      KERNEL_SOURCE_ROVER: ${{ vars.KERNEL_SOURCE_ROVER }}
+      # PentWatch kernel releases are used for rubyfish unless the variable says otherwise.
+      KERNEL_SOURCE_RUBYFISH: ${{ vars.KERNEL_SOURCE_RUBYFISH || 'PentWatch/PentwatchOS-ticwatch-kernel' }}
+
     steps:
       - name: Find stock image source
         id: stock
@@ -80,8 +90,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            e2fsprogs attr android-sdk-libsparse-utils apktool zipalign \
-            zip unzip p7zip-full file
+            e2fsprogs attr android-sdk-libsparse-utils zipalign \
+            zip unzip p7zip-full file mkbootimg
+          # Official apktool: the distro package (2.7) cannot rebuild ClockworkSettings.
+          curl -fsSL -o "$RUNNER_TEMP/apktool.jar" \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+          echo "${APKTOOL_SHA256}  $RUNNER_TEMP/apktool.jar" | sha256sum -c -
+          sudo install -m 0644 "$RUNNER_TEMP/apktool.jar" /usr/local/lib/apktool.jar
+          # Absolute java path: the build runs under sudo, which resets PATH.
+          printf '#!/bin/sh\nexec %s -jar /usr/local/lib/apktool.jar "$@"\n' "$(command -v java)" \
+            | sudo tee /usr/local/bin/apktool >/dev/null
+          sudo chmod 0755 /usr/local/bin/apktool
+          apktool --version
 
       # Stock images are large; keep them between runs instead of downloading every time.
       - name: Restore stock image cache
@@ -102,6 +122,19 @@ jobs:
           else
             gh release download "stock-$DEVICE" -R "$GITHUB_REPOSITORY" -D "stock-cache/$DEVICE"
             for f in "stock-cache/$DEVICE"/*.gz; do [ -e "$f" ] && gunzip "$f"; done
+          fi
+
+      - name: Fetch custom kernel
+        if: steps.stock.outputs.source != 'none'
+        run: |
+          var="KERNEL_SOURCE_${DEVICE^^}"
+          kdir="devices/$DEVICE/kernel"
+          if ls "$kdir"/* >/dev/null 2>&1; then
+            echo "Using kernel committed in $kdir"
+          elif [ -n "${!var:-}" ]; then
+            bash tools/fetch-kernel.sh "${!var}" "$kdir"
+          else
+            echo "No custom kernel for $DEVICE, keeping the stock one"
           fi
 
       - name: Prepare work volume
