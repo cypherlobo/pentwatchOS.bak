@@ -1,0 +1,56 @@
+#!/sbin/sh
+# PentWatch flashable zip installer (shell-based update-binary for TWRP).
+# TWRP calls: update-binary <api> <outfd> <zip path>
+
+OUTFD="/proc/self/fd/$2"
+ZIPFILE="$3"
+BLOCK=/dev/block/bootdevice/by-name
+
+ui_print() {
+  echo "ui_print $1" > "$OUTFD"
+  echo "ui_print" > "$OUTFD"
+}
+
+abort() {
+  ui_print "ERROR: $1"
+  exit 1
+}
+
+# Values filled in at build time.
+TARGET_DEVICE="@DEVICE@"
+ROM_NAME="@ROM_NAME@"
+
+ui_print "-----------------------------"
+ui_print " $ROM_NAME"
+ui_print " Target: $TARGET_DEVICE"
+ui_print "-----------------------------"
+
+# Refuse to flash on a different watch model.
+CUR_DEVICE="$(getprop ro.product.device)"
+[ -z "$CUR_DEVICE" ] && CUR_DEVICE="$(getprop ro.build.product)"
+case "$CUR_DEVICE" in
+  *"$TARGET_DEVICE"*) ;;
+  *) abort "This zip is for $TARGET_DEVICE, but this device is '$CUR_DEVICE'" ;;
+esac
+
+# Partitions must not be mounted while raw images are written.
+for m in /system_root /system /vendor; do
+  umount "$m" 2>/dev/null
+done
+
+flash_image() {
+  # $1 = image name inside the zip, $2 = partition name
+  if unzip -l "$ZIPFILE" | grep -q " $1\$"; then
+    ui_print "Flashing $2..."
+    unzip -p "$ZIPFILE" "$1" | dd of="$BLOCK/$2" bs=4096 2>/dev/null \
+      || abort "Failed writing $2"
+  fi
+}
+
+flash_image system.img system
+flash_image vendor.img vendor
+flash_image boot.img boot
+
+sync
+ui_print "Done. Wipe data/cache if you came from stock or another ROM."
+exit 0
