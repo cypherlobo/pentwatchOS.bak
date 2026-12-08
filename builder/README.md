@@ -3,7 +3,7 @@
 Builds a TWRP-flashable PentWatch ROM zip from the stock Mobvoi images,
 using only free Linux tools.
 
-Supported watches: `rover`, `rubyfish` (TicWatch Pro 3), `ricefish` (TicWatch E3).
+Supported watches: `rover` and `rubyfish` (TicWatch Pro 3).
 
 ## Pipeline
 

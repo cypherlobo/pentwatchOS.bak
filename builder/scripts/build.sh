@@ -7,15 +7,19 @@
 #   3. copy devices/<device>/replace over system and vendor
 #   4. apply strings.xml.part patches to APKs (e.g. ClockworkSettings)
 #   5. copy the PentWatch overlay (your own branding and apps)
-#   6. pack everything into a TWRP-flashable zip
+#   6. build boot.img with your custom kernel, if there is one
+#   7. pack everything into a TWRP-flashable zip
 #
 # Usage: build.sh <rover|rubyfish>
 #
 # Expected layout under $WORK (default /work, the Docker volume):
 #   stock/<device>/system.img   raw or sparse dump of the system partition
 #   stock/<device>/vendor.img   raw or sparse dump of the vendor partition
-#   stock/<device>/boot.img     optional, only packed when INCLUDE_BOOT=1
+#   stock/<device>/boot.img     needed for a custom kernel, or with INCLUDE_BOOT=1
 #   rom/                        the PentWatch-ROM repository (devices/, config/)
+#     devices/<device>/kernel/    custom kernel (zImage-dtb, Image.gz-dtb, ...),
+#                                 repacked into the stock boot.img ramdisk
+#     devices/<device>/boot/boot.img  complete custom boot image, used as-is
 #   overlay/<device>/system/... optional PentWatch files, applied last
 #   overlay/<device>/vendor/... optional PentWatch files, applied last
 #   out/                        build results
@@ -23,10 +27,12 @@
 # Environment knobs:
 #   ROM_NAME        zip name prefix                    (default PentWatch)
 #   ROM_VERSION     value for ro.pentwatch.version     (default: date)
-#   INCLUDE_BOOT    1 to flash boot.img too            (default 0)
+#   INCLUDE_BOOT    1 to flash the stock boot.img too  (default 0;
+#                   a custom kernel or boot.img is always flashed)
 #   SKIP_DELETE     1 to keep the stock apps           (default 0)
 #   SKIP_PATCHES    1 to skip APK resource patches     (default 0)
 #   KEEP_WORKDIR    1 to keep the temp directory       (default 0)
+#   APKTOOL         apktool command                    (default apktool, needs 2.9+)
 
 set -Eeuo pipefail
 
@@ -38,6 +44,9 @@ INCLUDE_BOOT="${INCLUDE_BOOT:-0}"
 SKIP_DELETE="${SKIP_DELETE:-0}"
 SKIP_PATCHES="${SKIP_PATCHES:-0}"
 KEEP_WORKDIR="${KEEP_WORKDIR:-0}"
+# apktool 2.9+ is required: older versions cannot rebuild apps that contain
+# inline "$" resources (ClockworkSettings does). Distro packages are too old.
+APKTOOL="${APKTOOL:-apktool}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 FLASH_DIR="${FLASH_DIR:-$SCRIPT_DIR/../flash}"
@@ -59,6 +68,8 @@ OUT="$WORK/out"
 REPLACE="$ROM/devices/$DEVICE/replace"
 PATCHES="$ROM/devices/$DEVICE/patches"
 DELETE_LIST="$ROM/config/deletefiles.txt"
+KERNEL_DIR="$ROM/devices/$DEVICE/kernel"
+CUSTOM_BOOT="$ROM/devices/$DEVICE/boot/boot.img"
 
 [ -f "$STOCK/system.img" ] || die "missing $STOCK/system.img"
 [ -f "$STOCK/vendor.img" ] || die "missing $STOCK/vendor.img"
@@ -202,9 +213,11 @@ apply_tree "$REPLACE"
 
 # --- 4. Apply APK resource patches -----------------------------------------
 
-# Rebuild only resources.arsc and put it back into the original APK, so the
-# original signature block stays. Android 9 does not fully verify APKs on
-# the system partition at boot.
+# Rebuild the resources with apktool and put resources.arsc plus res/ back
+# into the original APK, keeping its code, manifest and signature block.
+# Android 9 does not fully verify APKs on the system partition at boot.
+# res/ is swapped as a whole because the rebuilt table may use different
+# file paths than the original (e.g. obfuscated or inline "$" resources).
 patch_apk() {
   local patch_dir="$1" apk_name apk work decoded built
   apk_name="$(basename "$patch_dir")"
@@ -219,7 +232,7 @@ patch_apk() {
   built="$work/built.apk"
   mkdir -p "$work"
 
-  apktool d -f -s -o "$decoded" -p "$TMP/apktool-fw" "$apk" >/dev/null
+  $APKTOOL d -f -s -o "$decoded" -p "$TMP/apktool-fw" "$apk" >/dev/null
 
   while IFS= read -r -d '' part; do
     local rel="${part#"$patch_dir"/}"
@@ -235,13 +248,14 @@ patch_apk() {
     esac
   done < <(find "$patch_dir" -type f -print0)
 
-  apktool b -o "$built" -p "$TMP/apktool-fw" "$decoded" >/dev/null
+  $APKTOOL b -o "$built" -p "$TMP/apktool-fw" "$decoded" >/dev/null
 
-  # Swap resources.arsc (stored uncompressed) into a copy of the original APK.
-  mkdir -p "$work/arsc"
-  unzip -o -q "$built" resources.arsc -d "$work/arsc"
+  # Swap resources.arsc (stored uncompressed) and res/ into a copy of the original APK.
+  mkdir -p "$work/res-new"
+  unzip -o -q "$built" 'resources.arsc' 'res/*' -d "$work/res-new"
   cp "$apk" "$work/patched.apk"
-  (cd "$work/arsc" && zip -q -0 "$work/patched.apk" resources.arsc)
+  zip -q -d "$work/patched.apk" 'res/*' >/dev/null 2>&1 || true
+  (cd "$work/res-new" && zip -q -0 "$work/patched.apk" resources.arsc && zip -q -r -D "$work/patched.apk" res)
   zipalign -f -p 4 "$work/patched.apk" "$work/aligned.apk"
   cat "$work/aligned.apk" > "$apk"
 }
@@ -251,7 +265,7 @@ if [ "$SKIP_PATCHES" != 1 ] && [ -d "$PATCHES" ]; then
   mkdir -p "$TMP/apktool-fw"
   for fw in "$SYS_ROOT"/framework/*.apk; do
     [ -f "$fw" ] || continue
-    apktool if -p "$TMP/apktool-fw" "$fw" >/dev/null 2>&1 || warn "could not install framework $(basename "$fw")"
+    $APKTOOL if -p "$TMP/apktool-fw" "$fw" >/dev/null 2>&1 || warn "could not install framework $(basename "$fw")"
   done
   while IFS= read -r -d '' patch_dir; do
     patch_apk "$patch_dir"
@@ -291,7 +305,43 @@ umount "$MNT_VEN"
 e2fsck -fy "$TMP/system.img" >/dev/null 2>&1 || [ $? -le 2 ] || die "system image is corrupted after patching"
 e2fsck -fy "$TMP/vendor.img" >/dev/null 2>&1 || [ $? -le 2 ] || die "vendor image is corrupted after patching"
 
-# --- 6. Pack flashable zip --------------------------------------------------
+# --- 6. Boot image ------------------------------------------------------------
+
+BOOT_IMG=""
+KERNEL=""
+for name in zImage-dtb Image.gz-dtb Image.gz zImage Image; do
+  if [ -f "$KERNEL_DIR/$name" ]; then KERNEL="$KERNEL_DIR/$name"; break; fi
+done
+
+if [ -f "$CUSTOM_BOOT" ]; then
+  log "Using custom boot image ($CUSTOM_BOOT)"
+  BOOT_IMG="$CUSTOM_BOOT"
+elif [ -n "$KERNEL" ]; then
+  [ -f "$STOCK/boot.img" ] || die "custom kernel found but $STOCK/boot.img is missing"
+  log "Repacking stock boot.img with custom kernel $(basename "$KERNEL")"
+  # Read back the exact mkbootimg arguments of the stock image (header
+  # version, offsets, cmdline, ramdisk) and swap only the kernel.
+  mapfile -d '' stock_args < <(unpack_bootimg --boot_img "$STOCK/boot.img" \
+    --out "$TMP/boot-unpacked" --format=mkbootimg -0)
+  new_args=()
+  for ((i = 0; i < ${#stock_args[@]}; i++)); do
+    if [ "${stock_args[i]}" = "--kernel" ]; then
+      new_args+=(--kernel "$KERNEL")
+      i=$((i + 1))
+    else
+      new_args+=("${stock_args[i]}")
+    fi
+  done
+  # pylib provides a stub "gki" module missing from some mkbootimg packages.
+  PYTHONPATH="$SCRIPT_DIR/pylib${PYTHONPATH:+:$PYTHONPATH}" \
+    mkbootimg "${new_args[@]}" --output "$TMP/boot.img"
+  BOOT_IMG="$TMP/boot.img"
+elif [ "$INCLUDE_BOOT" = 1 ]; then
+  [ -f "$STOCK/boot.img" ] || die "INCLUDE_BOOT=1 but $STOCK/boot.img is missing"
+  BOOT_IMG="$STOCK/boot.img"
+fi
+
+# --- 7. Pack flashable zip --------------------------------------------------
 
 ZIP_NAME="${ROM_NAME}-${DISPLAY_ID}_${DEVICE}_${ROM_VERSION}.zip"
 log "Packing $ZIP_NAME"
@@ -301,10 +351,7 @@ sed -e "s/@DEVICE@/$DEVICE/g" -e "s/@ROM_NAME@/$ROM_NAME $ROM_VERSION/g" \
   "$FLASH_DIR/update-binary" > "$PKG/META-INF/com/google/android/update-binary"
 cp "$FLASH_DIR/updater-script" "$PKG/META-INF/com/google/android/updater-script"
 mv "$TMP/system.img" "$TMP/vendor.img" "$PKG/"
-if [ "$INCLUDE_BOOT" = 1 ]; then
-  [ -f "$STOCK/boot.img" ] || die "INCLUDE_BOOT=1 but $STOCK/boot.img is missing"
-  cp "$STOCK/boot.img" "$PKG/boot.img"
-fi
+[ -z "$BOOT_IMG" ] || cp "$BOOT_IMG" "$PKG/boot.img"
 
 rm -f "$OUT/$ZIP_NAME"
 (cd "$PKG" && zip -q -r -9 "$OUT/$ZIP_NAME" META-INF ./*.img)
